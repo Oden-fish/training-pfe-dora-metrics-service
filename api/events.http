@@ -1,0 +1,50 @@
+# 動作確認用のリクエスト。先に make run を実行しておく。
+
+### Argo CD の通知と同じ形のイベント。タグ(v1)を v2 に変えてもう一度送ると、1 回のデプロイとして数える
+POST http://localhost:8085/events
+Content-Type: application/cloudevents+json
+
+{
+  "specversion": "1.0",
+  "id": "{{$guid}}",
+  "source": "/argocd/applications/loan-screening-dev",
+  "type": "com.example.argocd.application.deployed.v1",
+  "time": "{{$datetime iso8601}}",
+  "datacontenttype": "application/json",
+  "data": {
+    "application": "loan-screening-dev",
+    "environment": "dev",
+    "images": ["registry.example.com/team/loan-portal-service:v1"]
+  }
+}
+
+### CDEvents の service.deployed を直接送る
+POST http://localhost:8085/events
+Content-Type: application/cloudevents+json
+
+{
+  "specversion": "1.0",
+  "id": "{{$guid}}",
+  "source": "/pipeline",
+  "type": "dev.cdevents.service.deployed.0.3.0",
+  "datacontenttype": "application/json",
+  "data": {
+    "context": { "timestamp": "{{$datetime iso8601}}" },
+    "subject": {
+      "id": "loan-status-service",
+      "content": {
+        "environment": { "id": "dev" },
+        "artifactId": "registry.example.com/team/loan-status-service:v1"
+      }
+    }
+  }
+}
+
+### 集計(直近 7 日)
+GET http://localhost:8085/dora?days=7
+
+### 記録したデプロイの一覧
+GET http://localhost:8085/deployments
+
+### Prometheus のメトリクス
+GET http://localhost:8085/metrics
