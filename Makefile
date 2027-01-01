@@ -9,6 +9,8 @@ APP_NAME := dora-metrics-service
 # イメージの push 先(例: docker.io/<namespace>)。空のときは push せず、ローカルの Docker にだけ作る
 REGISTRY ?=
 IMAGE_TAG ?= sha-$(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+# このコミットの時刻。イメージのラベルに入れる(DORA メトリクスの「変更のリードタイム」で、デプロイまでの時間を測るため。Ch9)
+COMMITTED_AT := $(shell git log -1 --format=%cI 2>/dev/null)
 
 # 開発ツール。バージョンは training-pfe-workshop の versions.env に合わせる
 LOCALBIN := $(CURDIR)/bin
@@ -49,9 +51,9 @@ run: ## アプリをローカルで起動する(http://localhost:8085。ソー�
 .PHONY: image
 image: $(KO) ## コンテナイメージを作る(ko)。REGISTRY を指定すると push する
 ifeq ($(strip $(REGISTRY)),)
-	$(KO) build --local --base-import-paths --tags $(IMAGE_TAG) ./cmd/$(APP_NAME)
+	$(KO) build --local --base-import-paths --image-label platform.example.com/committed-at=$(COMMITTED_AT) --tags $(IMAGE_TAG) ./cmd/$(APP_NAME)
 else
-	KO_DOCKER_REPO=$(REGISTRY) $(KO) build --base-import-paths --tags $(IMAGE_TAG) ./cmd/$(APP_NAME)
+	KO_DOCKER_REPO=$(REGISTRY) $(KO) build --base-import-paths --image-label platform.example.com/committed-at=$(COMMITTED_AT) --tags $(IMAGE_TAG) ./cmd/$(APP_NAME)
 endif
 
 .PHONY: clean

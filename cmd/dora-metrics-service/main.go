@@ -11,6 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"training-pfe/dora-metrics-service/internal/dora"
+	"training-pfe/dora-metrics-service/internal/image"
+	"training-pfe/dora-metrics-service/internal/ingest"
 	"training-pfe/dora-metrics-service/internal/server"
 )
 
@@ -33,9 +36,21 @@ func run(logger *slog.Logger) error {
 		port = defaultPort
 	}
 
+	// デプロイの記録を保存するファイル。空のときは、メモリにだけ保存する(終了すると消える)
+	store, err := dora.OpenStore(os.Getenv("DORA_DATA_FILE"))
+	if err != nil {
+		return err
+	}
+	ingester := &ingest.Ingester{
+		ImagePrefix: os.Getenv("DORA_IMAGE_PREFIX"),
+		Store:       store,
+		CommitTimes: image.Registry{Insecure: os.Getenv("DORA_REGISTRY_INSECURE") == "true"},
+		Logger:      logger,
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           server.NewHandler(serviceName),
+		Handler:           server.NewHandler(serviceName, store, ingester, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

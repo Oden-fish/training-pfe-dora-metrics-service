@@ -1,16 +1,105 @@
 package server_test
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"training-pfe/dora-metrics-service/internal/dora"
+	"training-pfe/dora-metrics-service/internal/ingest"
 	"training-pfe/dora-metrics-service/internal/server"
 )
 
+// commitTimes は、タグの名前からコミットの時刻を返す模擬。
+type commitTimes map[string]time.Time
+
+func (c commitTimes) CommittedAt(_ context.Context, image string) (*time.Time, error) {
+	_, tag, _ := strings.Cut(image, ":")
+	if t, ok := c[tag]; ok {
+		return &t, nil
+	}
+	return nil, nil
+}
+
+func newHandler(t *testing.T) http.Handler {
+	t.Helper()
+	store, err := dora.OpenStore(filepath.Join(t.TempDir(), "deployments.jsonl"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	logger := slog.New(slog.DiscardHandler)
+	return server.NewHandler("test-service", store, &ingest.Ingester{
+		ImagePrefix: "registry.example.com/team/loan-",
+		Store:       store,
+		CommitTimes: commitTimes{"v2": time.Now().Add(-90 * time.Minute)},
+		Logger:      logger,
+	}, logger)
+}
+
+// Argo CD の通知を 2 回受け取ると、2 回目のイメージだけがデプロイとして集計される。
+func TestEventsBecomeMetrics(t *testing.T) {
+	handler := newHandler(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, tag := range []string{"v1", "v2", "v2"} {
+		body := `{"specversion":"1.0","id":"` + tag + `","source":"/argocd","type":"com.example.argocd.application.deployed.v1",
+			"time":"` + now + `","datacontenttype":"application/json",
+			"data":{"application":"app","environment":"dev","images":["registry.example.com/team/loan-portal:` + tag + `","postgres:19"]}}`
+		req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/cloudevents+json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST /events: status = %d, body = %s", rec.Code, rec.Body)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dora?days=7", nil))
+	var summaries []dora.Summary
+	if err := json.NewDecoder(rec.Body).Decode(&summaries); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(summaries) != 2 || summaries[1].Service != "loan-portal" || summaries[1].Deployments != 1 || summaries[1].MedianLeadTimeSeconds == nil {
+		t.Fatalf("summaries = %+v", summaries)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if want := `dora_deployments{environment="dev",service="loan-portal",window="7d"} 1`; !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("metrics do not contain %q:\n%s", want, rec.Body)
+	}
+}
+
+func TestBadRequests(t *testing.T) {
+	handler := newHandler(t)
+	tests := []struct{ name, method, path, contentType, body string }{
+		{"not a CloudEvent", http.MethodPost, "/events", "application/json", `{}`},
+		{"no environment", http.MethodPost, "/events", "application/cloudevents+json",
+			`{"specversion":"1.0","id":"1","source":"/a","type":"com.example.argocd.application.deployed.v1","data":{"images":[]}}`},
+		{"days is not a number", http.MethodGet, "/dora?days=x", "", ""},
+		{"days is too large", http.MethodGet, "/dora?days=1000", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.path, strings.NewReader(tt.body))
+			req.Header.Set("Content-Type", tt.contentType)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+			}
+		})
+	}
+}
+
 func TestHello(t *testing.T) {
-	srv := httptest.NewServer(server.NewHandler("test-service"))
+	srv := httptest.NewServer(newHandler(t))
 	t.Cleanup(srv.Close)
 
 	res, err := http.Get(srv.URL + "/hello")
@@ -37,7 +126,7 @@ func TestHello(t *testing.T) {
 }
 
 func TestRoutes(t *testing.T) {
-	handler := server.NewHandler("test-service")
+	handler := newHandler(t)
 
 	tests := []struct {
 		name   string
