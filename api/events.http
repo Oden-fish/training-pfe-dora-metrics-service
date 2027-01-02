@@ -34,11 +34,39 @@ Content-Type: application/cloudevents+json
       "id": "loan-status-service",
       "content": {
         "environment": { "id": "dev" },
-        "artifactId": "registry.example.com/team/loan-status-service:v1"
+        "artifactId": "pkg:oci/loan-status-service?repository_url=registry.example.com%2Fteam%2Floan-status-service&tag=v1"
       }
     }
   }
 }
+
+### Tekton の PipelineRun が成功したときのイベント(使う部分だけ)
+POST http://localhost:8085/events
+Content-Type: application/cloudevents+json
+
+{
+  "specversion": "1.0",
+  "id": "{{$guid}}",
+  "source": "/apis/namespaces/ci/pipelineruns/loan-status-service-abcde",
+  "type": "dev.tekton.event.pipelinerun.successful.v1",
+  "datacontenttype": "application/json",
+  "data": {
+    "pipelineRun": {
+      "metadata": {
+        "name": "loan-status-service-{{$randomInt 1 100000}}",
+        "namespace": "ci",
+        "labels": { "app.kubernetes.io/name": "loan-status-service", "tekton.dev/pipeline": "ci" }
+      },
+      "status": {
+        "startTime": "{{$datetime iso8601 -3 m}}",
+        "completionTime": "{{$datetime iso8601}}"
+      }
+    }
+  }
+}
+
+### CI の集計(直近 7 日)
+GET http://localhost:8085/pipelines?days=7
 
 ### 集計(直近 7 日)
 GET http://localhost:8085/dora?days=7

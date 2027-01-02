@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"training-pfe/dora-metrics-service/internal/cdevents"
 	"training-pfe/dora-metrics-service/internal/dora"
 	"training-pfe/dora-metrics-service/internal/image"
 	"training-pfe/dora-metrics-service/internal/ingest"
@@ -41,16 +42,30 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// CI の実行の記録を保存するファイル。空のときは、同じくメモリにだけ保存する
+	runs, err := dora.OpenPipelineRunStore(os.Getenv("DORA_PIPELINE_RUNS_FILE"))
+	if err != nil {
+		return err
+	}
 	ingester := &ingest.Ingester{
 		ImagePrefix: os.Getenv("DORA_IMAGE_PREFIX"),
 		Store:       store,
+		Runs:        runs,
 		CommitTimes: image.Registry{Insecure: os.Getenv("DORA_REGISTRY_INSECURE") == "true"},
 		Logger:      logger,
+	}
+	// 記録したものを CDEvents にして送る先(Knative Eventing の Broker など)。空のときは送らない
+	if sink := os.Getenv("DORA_EVENTS_SINK"); sink != "" {
+		publisher, err := cdevents.NewPublisher(sink)
+		if err != nil {
+			return err
+		}
+		ingester.Publisher = publisher
 	}
 
 	srv := &http.Server{
 		Addr:              ":" + port,
-		Handler:           server.NewHandler(serviceName, store, ingester, logger),
+		Handler:           server.NewHandler(serviceName, store, runs, ingester, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

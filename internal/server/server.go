@@ -36,9 +36,9 @@ type HelloResponse struct {
 }
 
 // NewHandler は、サービスのすべてのエンドポイントを登録したハンドラーを返す。
-func NewHandler(service string, store *dora.Store, ingester Ingester, logger *slog.Logger) http.Handler {
+func NewHandler(service string, store *dora.Store, runs *dora.PipelineRunStore, ingester Ingester, logger *slog.Logger) http.Handler {
 	registry := prometheus.NewRegistry()
-	registry.MustRegister(newCollector(store, time.Now))
+	registry.MustRegister(newCollector(store, runs, time.Now))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, _ *http.Request) {
@@ -56,19 +56,31 @@ func NewHandler(service string, store *dora.Store, ingester Ingester, logger *sl
 		writeJSON(w, http.StatusOK, deployments)
 	})
 	mux.HandleFunc("GET /dora", func(w http.ResponseWriter, r *http.Request) {
-		days := defaultDays
-		if v := r.URL.Query().Get("days"); v != "" {
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 1 || n > maxDays {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "days must be between 1 and 365"})
-				return
-			}
-			days = n
+		if days, ok := parseDays(w, r); ok {
+			writeJSON(w, http.StatusOK, dora.Summarize(store.All(), time.Now(), days))
 		}
-		writeJSON(w, http.StatusOK, dora.Summarize(store.All(), time.Now(), days))
+	})
+	mux.HandleFunc("GET /pipelines", func(w http.ResponseWriter, r *http.Request) {
+		if days, ok := parseDays(w, r); ok {
+			writeJSON(w, http.StatusOK, dora.SummarizePipelines(runs.All(), time.Now(), days))
+		}
 	})
 	mux.Handle("GET /metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 	return mux
+}
+
+// parseDays は、集計の期間(クエリの days)を読む。正しくないときは、エラーを返して false にする。
+func parseDays(w http.ResponseWriter, r *http.Request) (int, bool) {
+	v := r.URL.Query().Get("days")
+	if v == "" {
+		return defaultDays, true
+	}
+	days, err := strconv.Atoi(v)
+	if err != nil || days < 1 || days > maxDays {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "days must be between 1 and 365"})
+		return 0, false
+	}
+	return days, true
 }
 
 // receiveEvent は、CloudEvents(HTTP の structured モードと binary モード)を受け取る。
