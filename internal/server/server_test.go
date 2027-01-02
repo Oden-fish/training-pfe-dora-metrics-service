@@ -33,10 +33,15 @@ func newHandler(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatalf("OpenStore: %v", err)
 	}
+	runs, err := dora.OpenPipelineRunStore("")
+	if err != nil {
+		t.Fatalf("OpenPipelineRunStore: %v", err)
+	}
 	logger := slog.New(slog.DiscardHandler)
-	return server.NewHandler("test-service", store, &ingest.Ingester{
+	return server.NewHandler("test-service", store, runs, &ingest.Ingester{
 		ImagePrefix: "registry.example.com/team/loan-",
 		Store:       store,
+		Runs:        runs,
 		CommitTimes: commitTimes{"v2": time.Now().Add(-90 * time.Minute)},
 		Logger:      logger,
 	}, logger)
@@ -76,6 +81,40 @@ func TestEventsBecomeMetrics(t *testing.T) {
 	}
 }
 
+// Tekton の PipelineRun のイベント(binary モード)が、CI の集計とメトリクスになる。
+func TestPipelineRuns(t *testing.T) {
+	handler := newHandler(t)
+	finished := time.Now().UTC().Truncate(time.Second)
+	body := `{"pipelineRun":{"metadata":{"name":"loan-x-1","namespace":"ci","labels":{"app.kubernetes.io/name":"loan-x","tekton.dev/pipeline":"ci"}},
+		"status":{"startTime":"` + finished.Add(-3*time.Minute).Format(time.RFC3339) + `","completionTime":"` + finished.Format(time.RFC3339) + `"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(body))
+	for k, v := range map[string]string{"Content-Type": "application/json", "Ce-Specversion": "1.0", "Ce-Id": "1", "Ce-Source": "/tekton", "Ce-Type": ingest.TypePipelineRunSuccessful} {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /events: status = %d, body = %s", rec.Code, rec.Body)
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pipelines?days=7", nil))
+	if want := `[{"repository":"loan-x","days":7,"runs":1,"failures":0,"successRate":1,"medianDurationSeconds":180}]`; strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("GET /pipelines = %s, want %s", rec.Body, want)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, want := range []string{
+		`ci_pipeline_runs{outcome="success",repository="loan-x",window="7d"} 1`,
+		`ci_pipeline_runs{outcome="failure",repository="loan-x",window="7d"} 0`,
+		`ci_pipeline_duration_median_seconds{repository="loan-x",window="7d"} 180`,
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("metrics do not contain %q:\n%s", want, rec.Body)
+		}
+	}
+}
+
 func TestBadRequests(t *testing.T) {
 	handler := newHandler(t)
 	tests := []struct{ name, method, path, contentType, body string }{
@@ -83,6 +122,9 @@ func TestBadRequests(t *testing.T) {
 		{"no environment", http.MethodPost, "/events", "application/cloudevents+json",
 			`{"specversion":"1.0","id":"1","source":"/a","type":"com.example.argocd.application.deployed.v1","data":{"images":[]}}`},
 		{"days is not a number", http.MethodGet, "/dora?days=x", "", ""},
+		{"no completion time", http.MethodPost, "/events", "application/cloudevents+json",
+			`{"specversion":"1.0","id":"1","source":"/a","type":"dev.tekton.event.pipelinerun.failed.v1","data":{"pipelineRun":{"metadata":{"name":"x"}}}}`},
+		{"days of pipelines is zero", http.MethodGet, "/pipelines?days=0", "", ""},
 		{"days is too large", http.MethodGet, "/dora?days=1000", "", ""},
 	}
 	for _, tt := range tests {

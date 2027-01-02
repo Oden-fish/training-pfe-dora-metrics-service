@@ -94,3 +94,44 @@ func TestStoreAddAndReopen(t *testing.T) {
 		t.Error("Deployed does not return the last image of the environment")
 	}
 }
+
+// 取り消した実行と期間の外の実行は数えない。所要時間は、成功した実行の中央値。
+func TestSummarizePipelines(t *testing.T) {
+	now := time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "pipelineruns.jsonl")
+	store, err := dora.OpenPipelineRunStore(path)
+	if err != nil {
+		t.Fatalf("OpenPipelineRunStore: %v", err)
+	}
+	add := func(id, repository string, outcome dora.Outcome, finished time.Time, duration time.Duration) {
+		t.Helper()
+		r := dora.PipelineRun{ID: id, Repository: repository, Outcome: outcome, StartedAt: finished.Add(-duration), FinishedAt: finished}
+		if added, err := store.Add(r); err != nil || !added {
+			t.Fatalf("Add(%s) = %v, %v", id, added, err)
+		}
+		if added, err := store.Add(r); err != nil || added {
+			t.Fatalf("second Add(%s) = %v, %v", id, added, err)
+		}
+	}
+	add("1", "a", dora.OutcomeSuccess, now.Add(-time.Hour), 2*time.Minute)
+	add("2", "a", dora.OutcomeSuccess, now.Add(-time.Hour), 4*time.Minute)
+	add("3", "a", dora.OutcomeFailure, now.Add(-time.Hour), time.Hour)
+	add("4", "a", dora.OutcomeCancel, now.Add(-time.Hour), time.Hour)
+	add("5", "b", dora.OutcomeSuccess, now.AddDate(0, 0, -8), time.Minute)
+
+	reopened, err := dora.OpenPipelineRunStore(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got := dora.SummarizePipelines(reopened.All(), now, 7)
+	if len(got) != 2 {
+		t.Fatalf("summaries = %+v", got)
+	}
+	a, b := got[0], got[1]
+	if a.Runs != 3 || a.Failures != 1 || *a.SuccessRate != 2.0/3 || *a.MedianDurationSeconds != 180 {
+		t.Errorf("a = %+v", a)
+	}
+	if b.Repository != "b" || b.Runs != 0 || b.SuccessRate != nil || b.MedianDurationSeconds != nil {
+		t.Errorf("b = %+v", b)
+	}
+}

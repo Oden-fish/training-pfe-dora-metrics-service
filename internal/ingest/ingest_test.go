@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -88,5 +89,81 @@ func TestIngest(t *testing.T) {
 	invalid := newEvent(t, "dev.cdevents.service.deployed.0.3.0", map[string]any{"subject": map[string]any{"id": "x"}})
 	if err := ingester.Ingest(t.Context(), invalid); !errors.Is(err, ingest.ErrInvalidEvent) {
 		t.Errorf("invalid event: error = %v, want ErrInvalidEvent", err)
+	}
+}
+
+type recorder struct {
+	events []cloudevents.Event
+	err    error
+}
+
+func (r *recorder) Publish(_ context.Context, e cloudevents.Event) error {
+	r.events = append(r.events, e)
+	return r.err
+}
+
+// 新しく記録したものだけを CDEvents にして送る。送れなくても、記録は残り、エラーにしない。
+func TestPublish(t *testing.T) {
+	store, err := dora.OpenStore("")
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	runs, err := dora.OpenPipelineRunStore("")
+	if err != nil {
+		t.Fatalf("OpenPipelineRunStore: %v", err)
+	}
+	published := &recorder{err: errors.New("broker is down")}
+	ingester := &ingest.Ingester{
+		Store:       store,
+		Runs:        runs,
+		CommitTimes: commitTimesFunc(func(string) (*time.Time, error) { return nil, nil }),
+		Publisher:   published,
+		Logger:      slog.New(slog.DiscardHandler),
+	}
+
+	deployed := func(tag string) cloudevents.Event {
+		return newEvent(t, ingest.TypeApplicationDeployed, map[string]any{"environment": "dev", "images": []string{"localhost:5000/team/app:" + tag}})
+	}
+	pipelineRun := func(eventType, name, reason string) cloudevents.Event {
+		return newEvent(t, eventType, map[string]any{"pipelineRun": map[string]any{
+			"metadata": map[string]any{"name": name, "namespace": "ci", "labels": map[string]string{"tekton.dev/pipeline": "ci"}},
+			"status": map[string]any{
+				"startTime": "2027-01-02T00:00:00Z", "completionTime": "2027-01-02T00:02:00Z",
+				"conditions": []map[string]string{{"type": "Succeeded", "reason": reason}},
+			},
+		}})
+	}
+	for _, e := range []cloudevents.Event{
+		deployed("v1"), // 初めて見たバージョン: 送らない
+		deployed("v2"),
+		deployed("v2"), // 同じ通知がもう一度届いた: 送らない
+		newEvent(t, "dev.cdevents.service.deployed.0.3.0", map[string]any{ // CDEvents で受け取ったもの: 送り直さない
+			"context": map[string]any{"timestamp": "2027-01-03T00:00:00Z"},
+			"subject": map[string]any{"id": "app", "content": map[string]any{
+				"environment": map[string]any{"id": "dev"}, "artifactId": "pkg:oci/app?repository_url=localhost:5000%2Fteam%2Fapp&tag=v3",
+			}},
+		}),
+		pipelineRun(ingest.TypePipelineRunFailed, "run-1", "Failed"),
+		pipelineRun(ingest.TypePipelineRunFailed, "run-1", "Failed"),
+		pipelineRun(ingest.TypePipelineRunFailed, "run-2", "Cancelled"),
+	} {
+		if err := ingester.Ingest(t.Context(), e); err != nil {
+			t.Fatalf("Ingest(%s): %v", e.Type(), err)
+		}
+	}
+
+	var types []string
+	for _, e := range published.events {
+		types = append(types, e.Type())
+	}
+	want := []string{"dev.cdevents.service.deployed.0.3.0", "dev.cdevents.pipelinerun.finished.0.3.0", "dev.cdevents.pipelinerun.finished.0.3.0"}
+	if !slices.Equal(types, want) {
+		t.Errorf("published = %v, want %v", types, want)
+	}
+	if got := store.All(); len(got) != 3 || got[2].Image != "localhost:5000/team/app:v3" {
+		t.Errorf("deployments = %+v", got)
+	}
+	if got := runs.All(); len(got) != 2 || got[0].Outcome != dora.OutcomeFailure || got[1].Outcome != dora.OutcomeCancel || got[0].Repository != "ci" {
+		t.Errorf("pipeline runs = %+v", got)
 	}
 }

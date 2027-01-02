@@ -2,11 +2,11 @@
 
 CloudEvents / CDEvents から DORA メトリクスを集計するサービス (Go)
 
-デプロイの完了を知らせるイベントを受け取り、DORA メトリクスのうち「デプロイの頻度」と「変更のリードタイム」を集計します(勉強会の Ch9)。「変更失敗率」と「失敗したデプロイの復旧時間」は、まだ実装していません。
+デプロイの完了を知らせるイベントを受け取り、DORA メトリクスのうち「デプロイの頻度」と「変更のリードタイム」を集計します(勉強会の Ch9)。「変更失敗率」と「失敗したデプロイの復旧時間」は、まだ実装していません。Tekton の CI の結果(成功率と所要時間)も集計します。
 
 ## 仕組み
 
-1. Argo CD が、環境の同期が終わって正常に動いたときに、CloudEvents(`com.example.argocd.application.deployed.v1`)を `POST /events` に送ります。
+1. Argo CD が、環境の同期が終わって正常に動いたときに、CloudEvents(`com.example.argocd.application.deployed.v1`)を `POST /events` に送ります。直接でも、Knative Eventing の Broker 経由でも構いません。
 2. このサービスが、イベントに入っているイメージの一覧を、サービスごとの CDEvents `service.deployed` に変換します。CDEvents を直接送っても受け取れます。
 3. 前回とイメージが変わったサービスだけを、デプロイとして記録します。
 4. コミットの時刻は、イメージのラベル `platform.example.com/committed-at`(各サービスの `make image` が付ける)を、レジストリから読みます。
@@ -19,6 +19,23 @@ CloudEvents / CDEvents から DORA メトリクスを集計するサービス (G
 | ラベルが無い、またはレジストリから読めない | 数える | 数えない |
 | 設定だけを変えた(イメージは同じ) | 数えない | 数えない |
 
+### CI の実行
+
+Tekton が送る CloudEvents のうち、PipelineRun が終わったときのもの(`dev.tekton.event.pipelinerun.successful.v1` と `failed.v1`)を記録します。リポジトリの名前は、PipelineRun のラベル `app.kubernetes.io/name` から読みます。取り消した実行は、集計に入れません。
+
+### CDEvents の送信
+
+`DORA_EVENTS_SINK` を指定すると、新しく記録したものを [CDEvents](https://cdevents.dev/) にして、その URL(Broker など)に送ります。受け取る側は、Argo CD や Tekton の形式を知らなくて済みます。
+
+| 記録したもの | 送る CDEvents |
+|---|---|
+| デプロイ(初めて見たバージョンと、CDEvents で受け取ったものを除く) | `dev.cdevents.service.deployed` |
+| CI の実行 | `dev.cdevents.pipelinerun.finished`(`customData` に `repository` と `startedAt` を入れる) |
+
+送れなかったときは、3 回までやり直し、それでも送れなければログに残します。記録は残りますが、そのイベントは後から送り直しません。
+
+### 保存
+
 記録は、1 行に 1 件の JSON としてファイルに追記します。ファイルに書くのは 1 つのプロセスだけなので、Pod は 1 台で動かします。
 
 ## API
@@ -27,8 +44,9 @@ CloudEvents / CDEvents から DORA メトリクスを集計するサービス (G
 |---|---|
 | `POST /events` | CloudEvents を受け取る(structured モードと binary モード)。関係のない種類のイベントは無視する |
 | `GET /dora?days=30` | 環境ごと、サービスごとの集計(`days` は 1〜365。既定は 30) |
+| `GET /pipelines?days=30` | リポジトリごとの CI の集計(実行の回数、失敗の回数、成功率、成功した実行の所要時間の中央値) |
 | `GET /deployments` | 記録したデプロイの一覧 |
-| `GET /metrics` | Prometheus の形式。`dora_deployments` と `dora_lead_time_median_seconds`(ラベル: `environment`、`service`、`window`) |
+| `GET /metrics` | Prometheus の形式。`dora_deployments` と `dora_lead_time_median_seconds`(ラベル: `environment`、`service`、`window`)、`ci_pipeline_runs`(`repository`、`outcome`、`window`)、`ci_pipeline_duration_median_seconds`(`repository`、`window`) |
 | `GET /healthz` | ヘルスチェック |
 
 | 項目 | 内容 |
@@ -129,9 +147,10 @@ Dev Container の中で起動したアプリ(8085)は、VS Code が PC に転送
 .devcontainer/             Dev Container の定義と、初回に実行するスクリプト
 api/                       動作確認用の .http ファイル
 cmd/dora-metrics-service/  main パッケージ(起動と終了の処理)
-internal/dora/             デプロイの記録と、メトリクスの集計
+internal/cdevents/         CDEvents の作成と送信
+internal/dora/             デプロイと CI の実行の記録と、メトリクスの集計
 internal/image/            イメージのラベル(コミットの時刻)をレジストリから読む処理
-internal/ingest/           CloudEvents の受け取りと、CDEvents への変換
+internal/ingest/           CloudEvents(Argo CD、Tekton、CDEvents)の受け取り
 internal/server/           HTTP のハンドラー、Prometheus のメトリクス
 .golangci.yml              golangci-lint の設定
 Makefile                   共通のターゲット(CI も同じターゲットを呼ぶ)
@@ -144,7 +163,9 @@ Go の module のパスは `training-pfe/dora-metrics-service` です。GitHub �
 | 設定 | 既定値 | 上書きする環境変数 |
 |---|---|---|
 | ポート | `8085` | `PORT` |
-| 記録を保存するファイル | (空。メモリにだけ保存し、終了すると消える) | `DORA_DATA_FILE` |
+| デプロイの記録を保存するファイル | (空。メモリにだけ保存し、終了すると消える) | `DORA_DATA_FILE` |
+| CI の実行の記録を保存するファイル | (空。同上) | `DORA_PIPELINE_RUNS_FILE` |
+| CDEvents を送る URL | (空。送らない) | `DORA_EVENTS_SINK` |
 | デプロイとして数えるイメージ(この文字列で始まるもの) | (空。すべてのイメージ) | `DORA_IMAGE_PREFIX` |
 | HTTP のレジストリも使う | `false` | `DORA_REGISTRY_INSECURE` |
 
